@@ -1970,13 +1970,9 @@ def _equality_flexstrain(is_sparse: bool, newton: bool, is_discrete: bool = Fals
             xpos_n = flexnode_xpos_in[worldid, node_idx]
             refpos_n = flex_node0[node_idx]
             displ_n = cell_rot_inv * xpos_n - refpos_n
-            displs[idx_n, 0] = displ_n[0]
-            displs[idx_n, 1] = displ_n[1]
-            displs[idx_n, 2] = displ_n[2]
+            displs[idx_n] = displ_n
             off_n = xpos_n - subtree_com_in[worldid, body_rootid[bodyid_n]]
-            offsets[idx_n, 0] = off_n[0]
-            offsets[idx_n, 1] = off_n[1]
-            offsets[idx_n, 2] = off_n[2]
+            offsets[idx_n] = off_n
             idx_n += 1
     avg_invweight /= float(npc)
 
@@ -2020,10 +2016,7 @@ def _equality_flexstrain(is_sparse: bool, newton: bool, is_discrete: bool = Fals
           flex_stiffness[eigvec_base + 3 * k + 2],
         )
         residual += wp.dot(e_vec, displs[k])
-        ew = cell_rot * e_vec
-        eig_world[k, 0] = ew[0]
-        eig_world[k, 1] = ew[1]
-        eig_world[k, 2] = ew[2]
+        eig_world[k] = cell_rot * e_vec
 
       efc_pos_out[worldid, efcid] = residual
 
@@ -3203,8 +3196,6 @@ def _efc_contact_init_flex(
         if geom[1] < 0 and flex[1] >= 0 and (vert[1] >= 0 or elem[1] >= 0):
           if flex_interp[flex[1]] != 0:
             is_interp = True
-
-      if wp.static(has_flex_interp):
         if is_interp:
           rownnz = _flex_interp_rownnz(
             body_weldid,
@@ -3676,6 +3667,43 @@ def _efc_contact_jac_sparse_flex(
   vecdim = wp.types.vector(length=nmaxdim, dtype=float)
 
   @wp.func
+  def _scatter_row(
+    # In:
+    worldid: int,
+    sid: int,
+    da: int,
+    val: float,
+    qvel_da: float,
+    # Data out:
+    efc_J_colind_out: wp.array3d[int],
+    efc_J_out: wp.array3d[float],
+  ) -> float:
+    efc_J_colind_out[worldid, 0, sid] = da
+    efc_J_out[worldid, 0, sid] = val
+    return val * qvel_da
+
+  @wp.func
+  def _scatter_pyr_pair(
+    # In:
+    worldid: int,
+    base: int,
+    rownnz: int,
+    da: int,
+    Jp0: float,
+    Jt: float,
+    qvel_da: float,
+    # Data out:
+    efc_J_colind_out: wp.array3d[int],
+    efc_J_out: wp.array3d[float],
+  ) -> wp.vec2:
+    Jp = Jp0 + Jt
+    Jm = Jp0 - Jt
+    return wp.vec2(
+      _scatter_row(worldid, base, da, Jp, qvel_da, efc_J_colind_out, efc_J_out),
+      _scatter_row(worldid, base + rownnz, da, Jm, qvel_da, efc_J_colind_out, efc_J_out),
+    )
+
+  @wp.func
   def _scatter_sparse_col(
     # In:
     worldid: int,
@@ -3690,11 +3718,7 @@ def _efc_contact_jac_sparse_flex(
     frame_0: wp.vec3,
     frame_1: wp.vec3,
     frame_2: wp.vec3,
-    fri0: float,
-    fri1: float,
-    fri2: float,
-    fri3: float,
-    fri4: float,
+    fri: types.vec5,
     Jqvel: vecdim,
     # Data out:
     efc_J_colind_out: wp.array3d[int],
@@ -3702,117 +3726,102 @@ def _efc_contact_jac_sparse_flex(
   ) -> vecdim:
     """Projects contact Jacobian difference onto contact frame and scatters one CSR column."""
     Jp0 = wp.dot(frame_0, jacp_dif)
+    base = rowadr0 + nnz
     if wp.static(IS_ELLIPTIC):
-      sid = rowadr0 + nnz
-      efc_J_colind_out[worldid, 0, sid] = da
-      efc_J_out[worldid, 0, sid] = Jp0
-      Jqvel[0] += Jp0 * qvel_da
+      Jqvel[0] += _scatter_row(worldid, base, da, Jp0, qvel_da, efc_J_colind_out, efc_J_out)
       if wp.static(nmaxcondim > 1):
         if condim > 1:
-          J1 = wp.dot(frame_1, jacp_dif)
-          sid = rowadr0 + rownnz + nnz
-          efc_J_colind_out[worldid, 0, sid] = da
-          efc_J_out[worldid, 0, sid] = J1
-          Jqvel[1] += J1 * qvel_da
+          Jqvel[1] += _scatter_row(worldid, base + rownnz, da, wp.dot(frame_1, jacp_dif), qvel_da, efc_J_colind_out, efc_J_out)
       if wp.static(nmaxcondim > 2):
         if condim > 2:
-          J2 = wp.dot(frame_2, jacp_dif)
-          sid = rowadr0 + 2 * rownnz + nnz
-          efc_J_colind_out[worldid, 0, sid] = da
-          efc_J_out[worldid, 0, sid] = J2
-          Jqvel[2] += J2 * qvel_da
+          Jqvel[2] += _scatter_row(
+            worldid, base + 2 * rownnz, da, wp.dot(frame_2, jacp_dif), qvel_da, efc_J_colind_out, efc_J_out
+          )
       if wp.static(nmaxcondim > 3):
         if condim > 3:
-          J3 = wp.dot(frame_0, jacr_dif)
-          sid = rowadr0 + 3 * rownnz + nnz
-          efc_J_colind_out[worldid, 0, sid] = da
-          efc_J_out[worldid, 0, sid] = J3
-          Jqvel[3] += J3 * qvel_da
+          Jqvel[3] += _scatter_row(
+            worldid, base + 3 * rownnz, da, wp.dot(frame_0, jacr_dif), qvel_da, efc_J_colind_out, efc_J_out
+          )
       if wp.static(nmaxcondim > 4):
         if condim > 4:
-          J4 = wp.dot(frame_1, jacr_dif)
-          sid = rowadr0 + 4 * rownnz + nnz
-          efc_J_colind_out[worldid, 0, sid] = da
-          efc_J_out[worldid, 0, sid] = J4
-          Jqvel[4] += J4 * qvel_da
+          Jqvel[4] += _scatter_row(
+            worldid, base + 4 * rownnz, da, wp.dot(frame_1, jacr_dif), qvel_da, efc_J_colind_out, efc_J_out
+          )
       if wp.static(nmaxcondim > 5):
         if condim > 5:
-          J5 = wp.dot(frame_2, jacr_dif)
-          sid = rowadr0 + 5 * rownnz + nnz
-          efc_J_colind_out[worldid, 0, sid] = da
-          efc_J_out[worldid, 0, sid] = J5
-          Jqvel[5] += J5 * qvel_da
+          Jqvel[5] += _scatter_row(
+            worldid, base + 5 * rownnz, da, wp.dot(frame_2, jacr_dif), qvel_da, efc_J_colind_out, efc_J_out
+          )
     else:
       if condim == 1:
-        sid = rowadr0 + nnz
-        efc_J_colind_out[worldid, 0, sid] = da
-        efc_J_out[worldid, 0, sid] = Jp0
-        Jqvel[0] += Jp0 * qvel_da
+        Jqvel[0] += _scatter_row(worldid, base, da, Jp0, qvel_da, efc_J_colind_out, efc_J_out)
       if wp.static(nmaxcondim > 1):
         if condim > 1:
-          Jt1 = wp.dot(frame_1, jacp_dif) * fri0
-          J0p = Jp0 + Jt1
-          J0m = Jp0 - Jt1
-          sid = rowadr0 + nnz
-          efc_J_colind_out[worldid, 0, sid] = da
-          efc_J_out[worldid, 0, sid] = J0p
-          Jqvel[0] += J0p * qvel_da
-          sid = rowadr0 + rownnz + nnz
-          efc_J_colind_out[worldid, 0, sid] = da
-          efc_J_out[worldid, 0, sid] = J0m
-          Jqvel[1] += J0m * qvel_da
+          p = _scatter_pyr_pair(
+            worldid, base, rownnz, da, Jp0, wp.dot(frame_1, jacp_dif) * fri[0], qvel_da, efc_J_colind_out, efc_J_out
+          )
+          Jqvel[0] += p[0]
+          Jqvel[1] += p[1]
       if wp.static(nmaxcondim > 2):
         if condim > 2:
-          Jt2 = wp.dot(frame_2, jacp_dif) * fri1
-          J2p = Jp0 + Jt2
-          J2m = Jp0 - Jt2
-          sid = rowadr0 + 2 * rownnz + nnz
-          efc_J_colind_out[worldid, 0, sid] = da
-          efc_J_out[worldid, 0, sid] = J2p
-          Jqvel[2] += J2p * qvel_da
-          sid = rowadr0 + 3 * rownnz + nnz
-          efc_J_colind_out[worldid, 0, sid] = da
-          efc_J_out[worldid, 0, sid] = J2m
-          Jqvel[3] += J2m * qvel_da
+          p = _scatter_pyr_pair(
+            worldid,
+            base + 2 * rownnz,
+            rownnz,
+            da,
+            Jp0,
+            wp.dot(frame_2, jacp_dif) * fri[1],
+            qvel_da,
+            efc_J_colind_out,
+            efc_J_out,
+          )
+          Jqvel[2] += p[0]
+          Jqvel[3] += p[1]
       if wp.static(nmaxcondim > 3):
         if condim > 3:
-          Jt3 = wp.dot(frame_0, jacr_dif) * fri2
-          J4p = Jp0 + Jt3
-          J4m = Jp0 - Jt3
-          sid = rowadr0 + 4 * rownnz + nnz
-          efc_J_colind_out[worldid, 0, sid] = da
-          efc_J_out[worldid, 0, sid] = J4p
-          Jqvel[4] += J4p * qvel_da
-          sid = rowadr0 + 5 * rownnz + nnz
-          efc_J_colind_out[worldid, 0, sid] = da
-          efc_J_out[worldid, 0, sid] = J4m
-          Jqvel[5] += J4m * qvel_da
+          p = _scatter_pyr_pair(
+            worldid,
+            base + 4 * rownnz,
+            rownnz,
+            da,
+            Jp0,
+            wp.dot(frame_0, jacr_dif) * fri[2],
+            qvel_da,
+            efc_J_colind_out,
+            efc_J_out,
+          )
+          Jqvel[4] += p[0]
+          Jqvel[5] += p[1]
       if wp.static(nmaxcondim > 4):
         if condim > 4:
-          Jt4 = wp.dot(frame_1, jacr_dif) * fri3
-          J6p = Jp0 + Jt4
-          J6m = Jp0 - Jt4
-          sid = rowadr0 + 6 * rownnz + nnz
-          efc_J_colind_out[worldid, 0, sid] = da
-          efc_J_out[worldid, 0, sid] = J6p
-          Jqvel[6] += J6p * qvel_da
-          sid = rowadr0 + 7 * rownnz + nnz
-          efc_J_colind_out[worldid, 0, sid] = da
-          efc_J_out[worldid, 0, sid] = J6m
-          Jqvel[7] += J6m * qvel_da
+          p = _scatter_pyr_pair(
+            worldid,
+            base + 6 * rownnz,
+            rownnz,
+            da,
+            Jp0,
+            wp.dot(frame_1, jacr_dif) * fri[3],
+            qvel_da,
+            efc_J_colind_out,
+            efc_J_out,
+          )
+          Jqvel[6] += p[0]
+          Jqvel[7] += p[1]
       if wp.static(nmaxcondim > 5):
         if condim > 5:
-          Jt5 = wp.dot(frame_2, jacr_dif) * fri4
-          J8p = Jp0 + Jt5
-          J8m = Jp0 - Jt5
-          sid = rowadr0 + 8 * rownnz + nnz
-          efc_J_colind_out[worldid, 0, sid] = da
-          efc_J_out[worldid, 0, sid] = J8p
-          Jqvel[8] += J8p * qvel_da
-          sid = rowadr0 + 9 * rownnz + nnz
-          efc_J_colind_out[worldid, 0, sid] = da
-          efc_J_out[worldid, 0, sid] = J8m
-          Jqvel[9] += J8m * qvel_da
+          p = _scatter_pyr_pair(
+            worldid,
+            base + 8 * rownnz,
+            rownnz,
+            da,
+            Jp0,
+            wp.dot(frame_2, jacr_dif) * fri[4],
+            qvel_da,
+            efc_J_colind_out,
+            efc_J_out,
+          )
+          Jqvel[8] += p[0]
+          Jqvel[9] += p[1]
     return Jqvel
 
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
@@ -3906,22 +3915,18 @@ def _efc_contact_jac_sparse_flex(
       frame_1 = frame_in[conid, 1]
     if wp.static(nmaxcondim > 2):
       frame_2 = frame_in[conid, 2]
-    fri0 = float(0.0)
-    fri1 = float(0.0)
-    fri2 = float(0.0)
-    fri3 = float(0.0)
-    fri4 = float(0.0)
+    fri = types.vec5(0.0)
     if wp.static(not IS_ELLIPTIC):
       if wp.static(nmaxcondim > 1):
-        fri0 = friction_in[conid, 0]
+        fri[0] = friction_in[conid, 0]
       if wp.static(nmaxcondim > 2):
-        fri1 = friction_in[conid, 1]
+        fri[1] = friction_in[conid, 1]
       if wp.static(nmaxcondim > 3):
-        fri2 = friction_in[conid, 2]
+        fri[2] = friction_in[conid, 2]
       if wp.static(nmaxcondim > 4):
-        fri3 = friction_in[conid, 3]
+        fri[3] = friction_in[conid, 3]
       if wp.static(nmaxcondim > 5):
-        fri4 = friction_in[conid, 4]
+        fri[4] = friction_in[conid, 4]
 
     Jqvel = vecdim(0.0)
 
@@ -3933,8 +3938,6 @@ def _efc_contact_jac_sparse_flex(
       if geom[1] < 0 and flex[1] >= 0 and (vert[1] >= 0 or elem[1] >= 0):
         if flex_interp[flex[1]] != 0:
           is_interp = True
-
-    if wp.static(has_flex_interp):
       if is_interp:
         local_bodies = support.vec_interp_body(-1)
         local_weights = support.vec_interp_weight(0.0)
@@ -4069,11 +4072,7 @@ def _efc_contact_jac_sparse_flex(
             frame_0,
             frame_1,
             frame_2,
-            fri0,
-            fri1,
-            fri2,
-            fri3,
-            fri4,
+            fri,
             Jqvel,
             efc_J_colind_out,
             efc_J_out,
@@ -4404,11 +4403,7 @@ def _efc_contact_jac_sparse_flex(
           frame_0,
           frame_1,
           frame_2,
-          fri0,
-          fri1,
-          fri2,
-          fri3,
-          fri4,
+          fri,
           Jqvel,
           efc_J_colind_out,
           efc_J_out,
@@ -5365,174 +5360,97 @@ def _efc_contact_update_flex(
     con_pos = pos_in[conid]
 
     body_invweight0_id = worldid % body_invweight0.shape[0]
-    invweight1 = float(0.0)
-
-    if geom[0] >= 0:
-      b1 = geom_bodyid[geom[0]]
-      invweight1 = body_invweight0[body_invweight0_id, b1][0]
-    elif flex[0] >= 0:
-      f1 = flex[0]
-      is_interp1 = False
-      if wp.static(has_flex_interp):
-        if flex_interp[f1] != 0:
-          is_interp1 = True
-          invweight1 = _flex_interp_invweight(
-            body_invweight0,
+    invweight = float(0.0)
+    for side in range(2):
+      if geom[side] >= 0:
+        invweight += body_invweight0[body_invweight0_id, geom_bodyid[geom[side]]][0]
+      elif flex[side] >= 0:
+        f_side = flex[side]
+        is_interp_side = False
+        if wp.static(has_flex_interp):
+          if flex_interp[f_side] != 0:
+            is_interp_side = True
+            invweight += _flex_interp_invweight(
+              body_invweight0,
+              flex_dim,
+              flex_interp,
+              flex_cellnum,
+              flex_celladr,
+              flex_nodeadr,
+              flex_vertadr,
+              flex_elemdataadr,
+              flex_nodebodyid,
+              flex_cellempty,
+              flex_elem,
+              flex_vert0,
+              flexvert_xpos_in,
+              worldid,
+              f_side,
+              elem[side],
+              vert[side],
+              con_pos,
+            )
+        if not is_interp_side:
+          body_ids, weights = support.contact_bodies_and_weights(
+            jnt_bodyid,
+            geom_bodyid,
             flex_dim,
             flex_interp,
             flex_cellnum,
             flex_celladr,
             flex_nodeadr,
             flex_vertadr,
+            flex_elemadr,
+            flex_elemnum,
             flex_elemdataadr,
             flex_nodebodyid,
+            flex_vertbodyid,
             flex_cellempty,
             flex_elem,
             flex_vert0,
+            flex_rod_has_twist,
+            flex_rod_edgeadr,
+            flex_rod_edgenum,
+            flex_rodedge_jnt,
+            flex_elem_rodedge,
+            flex_vert_rodelem,
             flexvert_xpos_in,
-            worldid,
-            f1,
-            elem[0],
-            vert[0],
+            conid,
+            side,
+            geom,
+            flex,
+            elem,
+            vert,
             con_pos,
-          )
-      if not is_interp1:
-        body_ids, weights = support.contact_bodies_and_weights(
-          jnt_bodyid,
-          geom_bodyid,
-          flex_dim,
-          flex_interp,
-          flex_cellnum,
-          flex_celladr,
-          flex_nodeadr,
-          flex_vertadr,
-          flex_elemadr,
-          flex_elemnum,
-          flex_elemdataadr,
-          flex_nodebodyid,
-          flex_vertbodyid,
-          flex_cellempty,
-          flex_elem,
-          flex_vert0,
-          flex_rod_has_twist,
-          flex_rod_edgeadr,
-          flex_rod_edgenum,
-          flex_rodedge_jnt,
-          flex_elem_rodedge,
-          flex_vert_rodelem,
-          flexvert_xpos_in,
-          conid,
-          0,
-          geom,
-          flex,
-          elem,
-          vert,
-          con_pos,
-          worldid,
-        )
-        b0 = body_ids[0]
-        b1 = body_ids[1]
-        b2 = body_ids[2]
-        b3 = body_ids[3]
-        invweight1 = weights[0] * body_invweight0[body_invweight0_id, b0][0]
-        if b1 >= 0:
-          invweight1 += weights[1] * body_invweight0[body_invweight0_id, b1][0]
-        if b2 >= 0:
-          invweight1 += weights[2] * body_invweight0[body_invweight0_id, b2][0]
-        if b3 >= 0:
-          invweight1 += weights[3] * body_invweight0[body_invweight0_id, b3][0]
-
-    invweight2 = float(0.0)
-
-    if geom[1] >= 0:
-      b2 = geom_bodyid[geom[1]]
-      invweight2 = body_invweight0[body_invweight0_id, b2][0]
-    elif flex[1] >= 0:
-      f2 = flex[1]
-      is_interp2 = False
-      if wp.static(has_flex_interp):
-        if flex_interp[f2] != 0:
-          is_interp2 = True
-          invweight2 = _flex_interp_invweight(
-            body_invweight0,
-            flex_dim,
-            flex_interp,
-            flex_cellnum,
-            flex_celladr,
-            flex_nodeadr,
-            flex_vertadr,
-            flex_elemdataadr,
-            flex_nodebodyid,
-            flex_cellempty,
-            flex_elem,
-            flex_vert0,
-            flexvert_xpos_in,
             worldid,
-            f2,
-            elem[1],
-            vert[1],
-            con_pos,
           )
-      if not is_interp2:
-        body_ids, weights = support.contact_bodies_and_weights(
-          jnt_bodyid,
-          geom_bodyid,
-          flex_dim,
-          flex_interp,
-          flex_cellnum,
-          flex_celladr,
-          flex_nodeadr,
-          flex_vertadr,
-          flex_elemadr,
-          flex_elemnum,
-          flex_elemdataadr,
-          flex_nodebodyid,
-          flex_vertbodyid,
-          flex_cellempty,
-          flex_elem,
-          flex_vert0,
-          flex_rod_has_twist,
-          flex_rod_edgeadr,
-          flex_rod_edgenum,
-          flex_rodedge_jnt,
-          flex_elem_rodedge,
-          flex_vert_rodelem,
-          flexvert_xpos_in,
-          conid,
-          1,
-          geom,
-          flex,
-          elem,
-          vert,
-          con_pos,
-          worldid,
-        )
-        b0 = body_ids[0]
-        b1 = body_ids[1]
-        b2 = body_ids[2]
-        b3 = body_ids[3]
-        invweight2 = weights[0] * body_invweight0[body_invweight0_id, b0][0]
-        if b1 >= 0:
-          invweight2 += weights[1] * body_invweight0[body_invweight0_id, b1][0]
-        if b2 >= 0:
-          invweight2 += weights[2] * body_invweight0[body_invweight0_id, b2][0]
-        if b3 >= 0:
-          invweight2 += weights[3] * body_invweight0[body_invweight0_id, b3][0]
+          invweight += weights[0] * body_invweight0[body_invweight0_id, body_ids[0]][0]
+          if body_ids[1] >= 0:
+            invweight += weights[1] * body_invweight0[body_invweight0_id, body_ids[1]][0]
+          if body_ids[2] >= 0:
+            invweight += weights[2] * body_invweight0[body_invweight0_id, body_ids[2]][0]
+          if body_ids[3] >= 0:
+            invweight += weights[3] * body_invweight0[body_invweight0_id, body_ids[3]][0]
 
-    invweight = invweight1 + invweight2
     solref = solref_in[conid]
     solimp = solimp_in[conid]
 
+    friction = vec5(0.0)
+    fri0 = float(0.0)
+    b_fri = float(0.0)
+    f_fri = float(1.0)
+    impratio_inv = float(0.0)
     if wp.static(IS_ELLIPTIC):
       ndim = condim
       efc_type = ConstraintType.CONTACT_FRICTIONLESS if condim == 1 else ConstraintType.CONTACT_ELLIPTIC
-      solreffriction = solreffriction_in[conid]
-      friction = friction_in[conid]
-      fri0 = friction[0]
-      ref_fri = solreffriction if (solreffriction[0] or solreffriction[1]) else solref
-      b_fri = _contact_kbimp(opt_disableflags, timestep, ref_fri, solimp, pos, is_discrete)[1]
-      f_fri = 1.0 + timestep * b_fri if is_discrete else 1.0
-      impratio_inv = impratio_invsqrt * impratio_invsqrt
+      if condim > 1:
+        solreffriction = solreffriction_in[conid]
+        friction = friction_in[conid]
+        fri0 = friction[0]
+        ref_fri = solreffriction if (solreffriction[0] or solreffriction[1]) else solref
+        b_fri = _contact_kbimp(opt_disableflags, timestep, ref_fri, solimp, pos, is_discrete)[1]
+        f_fri = 1.0 + timestep * b_fri if wp.static(is_discrete) else 1.0
+        impratio_inv = impratio_invsqrt * impratio_invsqrt
     else:
       if condim == 1:
         ndim = 1
@@ -5543,6 +5461,13 @@ def _efc_contact_update_flex(
         fri0 = friction_in[conid][0]
         invweight = invweight + fri0 * fri0 * invweight
         invweight = invweight * 2.0 * fri0 * fri0 * impratio_invsqrt * impratio_invsqrt
+
+    adhesion = float(0.0)
+    if wp.static(flg_adhesion):
+      adhesion = adhesion_in[conid]
+      if wp.static(not IS_ELLIPTIC):
+        if condim > 1:
+          adhesion = adhesion / float(ndim)
 
     for dimid in range(ndim):
       efcid = efcid0 + dimid
@@ -5592,7 +5517,6 @@ def _efc_contact_update_flex(
           efc_D_out[worldid, efcid] /= invweight_scale
           efc_aref_out[worldid, efcid] = -b_fri * Jqvel / f_fri
       if wp.static(flg_adhesion):
-        adhesion = adhesion_in[conid]
         if adhesion != 0.0:
           efc_D = efc_D_out[worldid, efcid]
           if efc_D > 0.0:
@@ -5600,8 +5524,6 @@ def _efc_contact_update_flex(
               if dimid == 0:
                 efc_aref_out[worldid, efcid] += (1.0 / efc_D) * adhesion
             else:
-              if condim > 1:
-                adhesion = adhesion / float(ndim)
               efc_aref_out[worldid, efcid] += (1.0 / efc_D) * adhesion
 
   return kernel

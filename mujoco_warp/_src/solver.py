@@ -33,6 +33,7 @@ from mujoco_warp._src.block_cholesky import clz64
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_augmented_factorize_solve_newton_func
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_factorize_solve_func
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_solve_newton_func
+from mujoco_warp._src.block_cholesky import create_blocked_cholesky_sparse_tiles_backsolve_func
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_sparse_tiles_factorize_solve_func
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_sparse_tiles_factorize_solve_newton_func
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_sparse_tiles_solve_newton_func
@@ -86,12 +87,13 @@ def create_inverse_context(m: types.Model, d: types.Data) -> InverseContext:
 def _sparse_cholesky_block_dim(m: types.Model) -> int:
   """Returns the sparse-tile Cholesky CTA size (keeps 16x16 rigid models on the blocked dim)."""
   if m.M_tile_size == types.TILE_SIZE_CHOLESKY_SPARSE_LARGE or m.nflex > 0:
-    return m.block_dim.update_gradient_cholesky_sparse
+    return 128
   return m.block_dim.update_gradient_cholesky_blocked
 
 
 def _use_multi_cta_cholesky(m: types.Model, d: types.Data) -> bool:
   """Whether multi-CTA sparse-tile Cholesky should run (low nworld, large discrete nv)."""
+  # Multi-CTA parallelism helps when few worlds cannot saturate SMs and nv > 576 amortizes launches.
   return (
     d.nworld <= 16
     and m.nv > 576
@@ -2378,111 +2380,84 @@ def _cg_check_init_done(
     wp.atomic_sub(nsolving_out, 0, 1)  # kernel_analyzer: ignore[atomic]
 
 
-@wp.kernel(module="unique")
-def _solve_init_search_cg_tiled(
-  # Model:
-  nv: int,
-  opt_tolerance: wp.array[float],
-  opt_integrator: int,
-  # In:
-  ctx_inertia_scale_in: wp.array[float],
-  ctx_grad_in: wp.array2d[float],
-  ctx_grad_dot_in: wp.array[float],
-  ctx_Mgrad_in: wp.array2d[float],
-  # Out:
-  ctx_search_out: wp.array2d[float],
-  ctx_search_dot_out: wp.array[float],
-  ctx_prev_grad_out: wp.array2d[float],
-  ctx_prev_Mgrad_out: wp.array2d[float],
-  ctx_done_out: wp.array[bool],
-  nsolving_out: wp.array[int],
-):
-  worldid, tid = wp.tid()
+@cache_kernel
+def _solve_init_search_cg_tiled(fused_diag: bool = False):
+  FUSED_DIAG = fused_diag
 
-  if ctx_done_out[worldid]:
-    return
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    nv: int,
+    opt_tolerance: wp.array[float],
+    opt_integrator: int,
+    # Data in:
+    qfrc_smooth_in: wp.array2d[float],
+    qfrc_constraint_in: wp.array2d[float],
+    efc_Ma_in: wp.array2d[float],
+    # In:
+    ctx_inertia_scale_in: wp.array[float],
+    diag_prec_in: wp.array2d[float],
+    # Out:
+    ctx_grad_out: wp.array2d[float],
+    ctx_grad_dot_out: wp.array[float],
+    ctx_Mgrad_out: wp.array2d[float],
+    ctx_search_out: wp.array2d[float],
+    ctx_search_dot_out: wp.array[float],
+    ctx_prev_grad_out: wp.array2d[float],
+    ctx_prev_Mgrad_out: wp.array2d[float],
+    ctx_done_out: wp.array[bool],
+    nsolving_out: wp.array[int],
+  ):
+    worldid, tid = wp.tid()
 
-  local_sums = wp.vec2(0.0)
-  BLOCK_DIM = wp.block_dim()
+    if ctx_done_out[worldid]:
+      return
 
-  for dofid in range(tid, nv, BLOCK_DIM):
-    grad = ctx_grad_in[worldid, dofid]
-    mgrad = ctx_Mgrad_in[worldid, dofid]
-    search = -1.0 * mgrad
-    ctx_search_out[worldid, dofid] = search
-    local_sums += wp.vec2(search * search, grad * mgrad)
+    BLOCK_DIM = wp.block_dim()
+    if wp.static(FUSED_DIAG):
+      local_sums3 = wp.vec3(0.0)
+      for dofid in range(tid, nv, BLOCK_DIM):
+        grad = efc_Ma_in[worldid, dofid] - qfrc_smooth_in[worldid, dofid] - qfrc_constraint_in[worldid, dofid]
+        mgrad = diag_prec_in[worldid, dofid] * grad
+        ctx_grad_out[worldid, dofid] = grad
+        ctx_Mgrad_out[worldid, dofid] = mgrad
+        search = -1.0 * mgrad
+        ctx_search_out[worldid, dofid] = search
+        local_sums3 += wp.vec3(search * search, grad * mgrad, grad * grad)
+        ctx_prev_grad_out[worldid, dofid] = grad
+        ctx_prev_Mgrad_out[worldid, dofid] = mgrad
+      sums3 = wp.tile_reduce(wp.add, wp.tile(local_sums3, preserve_type=True))[0]
+      if tid == 0:
+        ctx_search_dot_out[worldid] = sums3[0]
+        ctx_grad_dot_out[worldid] = sums3[2]
+        _cg_check_init_done(
+          opt_tolerance, opt_integrator, worldid, ctx_inertia_scale_in, sums3[1], sums3[2], ctx_done_out, nsolving_out
+        )
+    else:
+      local_sums2 = wp.vec2(0.0)
+      for dofid in range(tid, nv, BLOCK_DIM):
+        grad = ctx_grad_out[worldid, dofid]
+        mgrad = ctx_Mgrad_out[worldid, dofid]
+        search = -1.0 * mgrad
+        ctx_search_out[worldid, dofid] = search
+        local_sums2 += wp.vec2(search * search, grad * mgrad)
+        ctx_prev_grad_out[worldid, dofid] = grad
+        ctx_prev_Mgrad_out[worldid, dofid] = mgrad
+      sums2 = wp.tile_reduce(wp.add, wp.tile(local_sums2, preserve_type=True))[0]
+      if tid == 0:
+        ctx_search_dot_out[worldid] = sums2[0]
+        _cg_check_init_done(
+          opt_tolerance,
+          opt_integrator,
+          worldid,
+          ctx_inertia_scale_in,
+          sums2[1],
+          ctx_grad_dot_out[worldid],
+          ctx_done_out,
+          nsolving_out,
+        )
 
-    ctx_prev_grad_out[worldid, dofid] = grad
-    ctx_prev_Mgrad_out[worldid, dofid] = mgrad
-
-  sums = wp.tile_reduce(wp.add, wp.tile(local_sums, preserve_type=True))[0]
-
-  if tid == 0:
-    ctx_search_dot_out[worldid] = sums[0]
-    _cg_check_init_done(
-      opt_tolerance,
-      opt_integrator,
-      worldid,
-      ctx_inertia_scale_in,
-      sums[1],
-      ctx_grad_dot_in[worldid],
-      ctx_done_out,
-      nsolving_out,
-    )
-
-
-@wp.kernel(module="unique")
-def _solve_init_search_cg_diag_tiled(
-  # Model:
-  nv: int,
-  opt_tolerance: wp.array[float],
-  opt_integrator: int,
-  # Data in:
-  qfrc_smooth_in: wp.array2d[float],
-  qfrc_constraint_in: wp.array2d[float],
-  efc_Ma_in: wp.array2d[float],
-  # In:
-  ctx_inertia_scale_in: wp.array[float],
-  diag_prec_in: wp.array2d[float],
-  # Out:
-  ctx_grad_out: wp.array2d[float],
-  ctx_grad_dot_out: wp.array[float],
-  ctx_Mgrad_out: wp.array2d[float],
-  ctx_search_out: wp.array2d[float],
-  ctx_search_dot_out: wp.array[float],
-  ctx_prev_grad_out: wp.array2d[float],
-  ctx_prev_Mgrad_out: wp.array2d[float],
-  ctx_done_out: wp.array[bool],
-  nsolving_out: wp.array[int],
-):
-  worldid, tid = wp.tid()
-
-  if ctx_done_out[worldid]:
-    return
-
-  local_sums = wp.vec3(0.0)
-  BLOCK_DIM = wp.block_dim()
-
-  for dofid in range(tid, nv, BLOCK_DIM):
-    grad = efc_Ma_in[worldid, dofid] - qfrc_smooth_in[worldid, dofid] - qfrc_constraint_in[worldid, dofid]
-    mgrad = diag_prec_in[worldid, dofid] * grad
-    ctx_grad_out[worldid, dofid] = grad
-    ctx_Mgrad_out[worldid, dofid] = mgrad
-    search = -1.0 * mgrad
-    ctx_search_out[worldid, dofid] = search
-    local_sums += wp.vec3(search * search, grad * mgrad, grad * grad)
-
-    ctx_prev_grad_out[worldid, dofid] = grad
-    ctx_prev_Mgrad_out[worldid, dofid] = mgrad
-
-  sums = wp.tile_reduce(wp.add, wp.tile(local_sums, preserve_type=True))[0]
-
-  if tid == 0:
-    ctx_search_dot_out[worldid] = sums[0]
-    ctx_grad_dot_out[worldid] = sums[2]
-    _cg_check_init_done(
-      opt_tolerance, opt_integrator, worldid, ctx_inertia_scale_in, sums[1], sums[2], ctx_done_out, nsolving_out
-    )
+  return kernel
 
 
 @wp.kernel
@@ -5201,72 +5176,45 @@ def _symbolic_h_tile_cholesky(
 
     # Single reverse pass: propagate fill-in to elimination-tree parent, transpose into row_mask,
     # and finalize tile_is_diag (both col_mask[tk] and row_mask[tk] are final once tk is reached).
-    if wp.static(NWORDS == 1):
-      for tk in range(NTILES - 1, -1, -1):
-        cmask = col_mask_out[worldid, tk, 0]
-        if cmask != wp.uint64(0):
-          parent = 63 - clz64(cmask)
-          below = cmask & ((wp.uint64(1) << wp.uint64(parent)) - wp.uint64(1))
-          if below != wp.uint64(0):
-            col_mask_out[worldid, parent, 0] = col_mask_out[worldid, parent, 0] | below
-          tk_bit = wp.uint64(1) << wp.uint64(tk)
-          m = cmask
-          cnt = int(0)
-          while m != wp.uint64(0):
-            ti = ctz64(m)
-            m = m & (m - wp.uint64(1))
-            row_mask_out[worldid, ti, 0] = row_mask_out[worldid, ti, 0] | tk_bit
-            if wp.static(EMIT_COL_LIST):
-              col_list_out[worldid, tk, cnt] = ti
-              cnt += 1
-          if wp.static(EMIT_COL_LIST):
-            col_cnt_out[worldid, tk] = cnt
-          tile_is_diag_out[worldid, tk] = 0
-        else:
-          if wp.static(EMIT_COL_LIST):
-            col_cnt_out[worldid, tk] = 0
-          is_diag = tile_is_diag_out[worldid, tk] == 0 and row_mask_out[worldid, tk, 0] == wp.uint64(0)
-          tile_is_diag_out[worldid, tk] = wp.where(is_diag, 1, 0)
-    else:
-      for tk in range(NTILES - 1, -1, -1):
-        parent = int(-1)
-        for w_rev in range(wp.static(NWORDS)):
-          w = wp.static(NWORDS) - 1 - w_rev
+    for tk in range(NTILES - 1, -1, -1):
+      parent = int(-1)
+      for w_rev in range(wp.static(NWORDS)):
+        w = wp.static(NWORDS) - 1 - w_rev
+        cmask = col_mask_out[worldid, tk, w]
+        if parent < 0 and cmask != wp.uint64(0):
+          parent = w * 64 + 63 - clz64(cmask)
+      if parent >= 0:
+        p_w = parent // 64
+        below_parent = (wp.uint64(1) << wp.uint64(parent - p_w * 64)) - wp.uint64(1)
+        tk_w = tk // 64
+        tk_bit = wp.uint64(1) << wp.uint64(tk - tk_w * 64)
+        cnt = int(0)
+        for w in range(wp.static(NWORDS)):
           cmask = col_mask_out[worldid, tk, w]
-          if parent < 0 and cmask != wp.uint64(0):
-            parent = w * 64 + 63 - clz64(cmask)
-        if parent >= 0:
-          p_w = parent // 64
-          below_parent = (wp.uint64(1) << wp.uint64(parent - p_w * 64)) - wp.uint64(1)
-          tk_w = tk // 64
-          tk_bit = wp.uint64(1) << wp.uint64(tk - tk_w * 64)
-          cnt = int(0)
-          for w in range(wp.static(NWORDS)):
-            cmask = col_mask_out[worldid, tk, w]
-            if cmask != wp.uint64(0):
-              fill = (cmask & below_parent) if w == p_w else cmask
-              if w <= p_w and fill != wp.uint64(0):
-                col_mask_out[worldid, parent, w] = col_mask_out[worldid, parent, w] | fill
-              m = cmask
-              while m != wp.uint64(0):
-                ti = w * 64 + ctz64(m)
-                m = m & (m - wp.uint64(1))
-                row_mask_out[worldid, ti, tk_w] = row_mask_out[worldid, ti, tk_w] | tk_bit
-                if wp.static(EMIT_COL_LIST):
-                  col_list_out[worldid, tk, cnt] = ti
-                  cnt += 1
-          if wp.static(EMIT_COL_LIST):
-            col_cnt_out[worldid, tk] = cnt
-          tile_is_diag_out[worldid, tk] = 0
-        else:
-          if wp.static(EMIT_COL_LIST):
-            col_cnt_out[worldid, tk] = 0
-          has_row = int(0)
-          for w in range(wp.static(NWORDS)):
-            if row_mask_out[worldid, tk, w] != wp.uint64(0):
-              has_row = 1
-          is_diag = tile_is_diag_out[worldid, tk] == 0 and has_row == 0
-          tile_is_diag_out[worldid, tk] = wp.where(is_diag, 1, 0)
+          if cmask != wp.uint64(0):
+            fill = (cmask & below_parent) if w == p_w else cmask
+            if w <= p_w and fill != wp.uint64(0):
+              col_mask_out[worldid, parent, w] = col_mask_out[worldid, parent, w] | fill
+            m = cmask
+            while m != wp.uint64(0):
+              ti = w * 64 + ctz64(m)
+              m = m & (m - wp.uint64(1))
+              row_mask_out[worldid, ti, tk_w] = row_mask_out[worldid, ti, tk_w] | tk_bit
+              if wp.static(EMIT_COL_LIST):
+                col_list_out[worldid, tk, cnt] = ti
+                cnt += 1
+        if wp.static(EMIT_COL_LIST):
+          col_cnt_out[worldid, tk] = cnt
+        tile_is_diag_out[worldid, tk] = 0
+      else:
+        if wp.static(EMIT_COL_LIST):
+          col_cnt_out[worldid, tk] = 0
+        has_row = int(0)
+        for w in range(wp.static(NWORDS)):
+          if row_mask_out[worldid, tk, w] != wp.uint64(0):
+            has_row = 1
+        is_diag = tile_is_diag_out[worldid, tk] == 0 and has_row == 0
+        tile_is_diag_out[worldid, tk] = wp.where(is_diag, 1, 0)
 
   return kernel
 
@@ -5701,7 +5649,7 @@ def _chol_rl_diag(tile_size: int, skip_unchanged: bool = False, skip_noflip: boo
     rhs_work_out: wp.array3d[float],
   ):
     worldid = wp.tid()
-    if ctx_done_in[worldid] or tile_is_diag_in[worldid, tk] != 0:
+    if ctx_done_in[worldid]:
       return
     if wp.static(SKIP_NOFLIP):
       if state_changed_count_in[worldid] == 0:
@@ -5709,6 +5657,8 @@ def _chol_rl_diag(tile_size: int, skip_unchanged: bool = False, skip_noflip: boo
     if wp.static(SKIP_UNCHANGED):
       if quad_changed_count_in[worldid] == 0:
         return
+    if tile_is_diag_in[worldid, tk] != 0:
+      return
 
     k = tk * wp.static(TILE_SIZE)
     A_kk = wp.tile_load(
@@ -5756,7 +5706,7 @@ def _chol_rl_panel(tile_size: int, skip_unchanged: bool = False, skip_noflip: bo
     rhs_work_out: wp.array3d[float],
   ):
     worldid, slot = wp.tid()
-    if ctx_done_in[worldid] or slot >= col_cnt_in[worldid, tk]:
+    if ctx_done_in[worldid]:
       return
     if wp.static(SKIP_NOFLIP):
       if state_changed_count_in[worldid] == 0:
@@ -5764,6 +5714,8 @@ def _chol_rl_panel(tile_size: int, skip_unchanged: bool = False, skip_noflip: bo
     if wp.static(SKIP_UNCHANGED):
       if quad_changed_count_in[worldid] == 0:
         return
+    if slot >= col_cnt_in[worldid, tk]:
+      return
 
     ti = col_list_in[worldid, tk, slot]
     k = tk * wp.static(TILE_SIZE)
@@ -5829,15 +5781,15 @@ def _chol_rl_schur(tile_size: int, skip_unchanged: bool = False, skip_noflip: bo
     worldid, pair_id = wp.tid()
     if ctx_done_in[worldid]:
       return
-    c = col_cnt_in[worldid, tk]
-    if pair_id >= c * (c + 1) // 2:
-      return
     if wp.static(SKIP_NOFLIP):
       if state_changed_count_in[worldid] == 0:
         return
     if wp.static(SKIP_UNCHANGED):
       if quad_changed_count_in[worldid] == 0:
         return
+    c = col_cnt_in[worldid, tk]
+    if pair_id >= c * (c + 1) // 2:
+      return
 
     pair = _tri_pair_index(pair_id)
     b = pair[0]
@@ -5968,15 +5920,9 @@ def _chol_rl_finish_eff(tile_size: int, matrix_size: int, vector_size: int):
     res_out: wp.array3d[float],
   ):
     worldid = wp.tid()
-    wp.static(
-      create_blocked_cholesky_sparse_tiles_solve_newton_func(
-        tile_size, matrix_size, vector_size, skip_fwd=True, with_newton_decrement=False
-      )
-    )(
+    wp.static(create_blocked_cholesky_sparse_tiles_backsolve_func(tile_size, matrix_size, vector_size))(
       hfactor_in[worldid],
       rhs_work_in[worldid],
-      rhs_work_in[worldid],
-      col_mask_in[worldid],
       col_mask_in[worldid],
       tile_is_diag_in[worldid],
       matrix_size,
@@ -6167,13 +6113,7 @@ def _prepare_cholesky_sparse_tiles(
     _symbolic_h_tile_cholesky(ntiles, skip_unchanged, skip_noflip, structural, emit_col_list),
     dim=d.nworld,
     inputs=[done, h_tile_nz, quad_changed, state_changed],
-    outputs=[
-      h_row_mask,
-      h_col_mask,
-      h_tile_is_diag,
-      h_col_cnt if emit_col_list else wp.empty((0, 0), dtype=int),
-      h_col_list if emit_col_list else wp.empty((0, 0, 0), dtype=int),
-    ],
+    outputs=[h_row_mask, h_col_mask, h_tile_is_diag, h_col_cnt, h_col_list],
   )
   wp.launch(
     _prepare_h_rhs_work(tile_size, m.nv, skip_unchanged, skip_noflip),
@@ -6544,7 +6484,6 @@ def use_eff_solve_newton(m: types.Model, d: types.Data, has_efm_con: bool = Fals
       )
     )
     and (m.efm_general_csr or (not m.has_non_simple_flex and m.flex_interp_assemblable))
-    and not m.has_fluid
     and not (m.opt.enableflags & types.EnableBit.SLEEP)
     and m.nv > 0
   )
@@ -7249,176 +7188,11 @@ def _update_gradient_incremental(
     )
 
 
-@functools.lru_cache(maxsize=None)
-def _cg_finish_search_update_func(warn_overflow: int, record_iter_overflow: bool = True):
+@cache_kernel
+def _solve_search_update_cg_tiled(warn_overflow: int, record_iter_overflow: bool = True, fused_diag: bool = False):
   WARN_OVERFLOW = warn_overflow
   RECORD_ITER_OVERFLOW = record_iter_overflow
-
-  @wp.func
-  def finish_search_update(
-    # Model:
-    nv: int,
-    opt_tolerance: wp.array[float],
-    opt_iterations: int,
-    # In:
-    worldid: int,
-    tid: int,
-    niter: int,
-    local_sums: types.vec5,
-    ctx_inertia_scale_in: wp.array[float],
-    ctx_improvement_in: wp.array[float],
-    ctx_alpha_in: wp.array[float],
-    ctx_grad: wp.array2d[float],
-    ctx_Mgrad: wp.array2d[float],
-    ctx_search_in: wp.array2d[float],
-    # Data out:
-    solver_niter_out: wp.array[int],
-    overflow_out: wp.array[int],
-    # Out:
-    ctx_search_out: wp.array2d[float],
-    ctx_search_dot_out: wp.array[float],
-    ctx_prev_grad_out: wp.array2d[float],
-    ctx_prev_Mgrad_out: wp.array2d[float],
-    nsolving_out: wp.array[int],
-    ctx_done_out: wp.array[bool],
-  ):
-    # Also syncs the block before niter, done, search, and prev_grad are written.
-    sums = wp.tile_reduce(wp.add, wp.tile(local_sums, preserve_type=True))[0]
-
-    tolerance = opt_tolerance[worldid % opt_tolerance.shape[0]]
-    scale = ctx_inertia_scale_in[worldid]
-    alpha = ctx_alpha_in[worldid]
-    improvement = scale * ctx_improvement_in[worldid]
-    gradient = scale * wp.sqrt(sums[4])
-    done = (alpha == 0.0) or (improvement > 0.0 and improvement < tolerance) or (gradient < tolerance)
-    stop = done or niter == opt_iterations
-
-    if tid == 0:
-      solver_niter_out[worldid] = niter
-      if stop:
-        if wp.static(RECORD_ITER_OVERFLOW):
-          if not done:
-            if wp.static(bool(WARN_OVERFLOW & OverflowType.ITERATIONS)):
-              wp.printf(
-                "solver iterations limit reached - please increase iterations beyond %u\n"
-                "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.ITERATIONS (or = 0 for all)\n",
-                opt_iterations,
-              )
-            overflow_out[worldid] = overflow_out[worldid] | OverflowType.ITERATIONS
-        ctx_done_out[worldid] = True
-        wp.atomic_add(nsolving_out, 0, -1)  # kernel_analyzer: ignore[atomic]
-
-    if stop:
-      return
-
-    d_dot_y = sums[0]
-    if d_dot_y < types.MJ_MINVAL:
-      # conjugacy lost: restart to steepest descent
-      beta = 0.0
-    else:
-      inv_dy = 1.0 / d_dot_y
-      beta_hz = (sums[2] - 2.0 * sums[1] * inv_dy * sums[3]) * inv_dy
-      # diverge from MuJoCo C (eta_k < 0): clamp beta >= 0 (HZ+) to avoid amplifying 1-ulp
-      # parallel-reduction gradient differences (e.g. tree.xml) and an extra d' * d norm reduction
-      beta = wp.max(0.0, beta_hz)
-
-    BLOCK_DIM = wp.block_dim()
-    local_search_dot = float(0.0)
-    for dofid in range(tid, nv, BLOCK_DIM):
-      mgrad = ctx_Mgrad[worldid, dofid]
-      search = -1.0 * mgrad + beta * ctx_search_in[worldid, dofid]
-      ctx_search_out[worldid, dofid] = search
-      local_search_dot += search * search
-      ctx_prev_grad_out[worldid, dofid] = ctx_grad[worldid, dofid]
-      ctx_prev_Mgrad_out[worldid, dofid] = mgrad
-
-    search_dot_sum = wp.tile_reduce(wp.add, wp.tile(local_search_dot, preserve_type=True))
-
-    if tid == 0:
-      ctx_search_dot_out[worldid] = search_dot_sum[0]
-
-  return finish_search_update
-
-
-@cache_kernel
-def _solve_search_update_cg_tiled(warn_overflow: int, record_iter_overflow: bool = True):
-  finish_update = _cg_finish_search_update_func(warn_overflow, record_iter_overflow)
-
-  @wp.kernel(module="unique", enable_backward=False)
-  def kernel(
-    # Model:
-    nv: int,
-    opt_tolerance: wp.array[float],
-    opt_iterations: int,
-    # In:
-    ctx_inertia_scale_in: wp.array[float],
-    ctx_grad_in: wp.array2d[float],
-    ctx_Mgrad_in: wp.array2d[float],
-    ctx_prev_grad_in: wp.array2d[float],
-    ctx_prev_Mgrad_in: wp.array2d[float],
-    ctx_search_in: wp.array2d[float],
-    ctx_improvement_in: wp.array[float],
-    ctx_alpha_in: wp.array[float],
-    ctx_done_in: wp.array[bool],
-    # Data out:
-    solver_niter_out: wp.array[int],
-    overflow_out: wp.array[int],
-    # Out:
-    ctx_search_out: wp.array2d[float],
-    ctx_search_dot_out: wp.array[float],
-    ctx_prev_grad_out: wp.array2d[float],
-    ctx_prev_Mgrad_out: wp.array2d[float],
-    nsolving_out: wp.array[int],
-    ctx_done_out: wp.array[bool],
-  ):
-    worldid, tid = wp.tid()
-
-    if ctx_done_in[worldid]:
-      return
-
-    niter = solver_niter_out[worldid] + 1
-    BLOCK_DIM = wp.block_dim()
-
-    # Hager-Zhang: d' * y, y' * M * y, y' * Mgrad, d' * grad, and grad' * grad
-    local_sums = types.vec5(0.0)
-    for dofid in range(tid, nv, BLOCK_DIM):
-      grad = ctx_grad_in[worldid, dofid]
-      Mgrad = ctx_Mgrad_in[worldid, dofid]
-      graddif = grad - ctx_prev_grad_in[worldid, dofid]
-      mgraddif = Mgrad - ctx_prev_Mgrad_in[worldid, dofid]
-      search = ctx_search_in[worldid, dofid]
-      local_sums += types.vec5(search * graddif, graddif * mgraddif, graddif * Mgrad, search * grad, grad * grad)
-
-    finish_update(
-      nv,
-      opt_tolerance,
-      opt_iterations,
-      worldid,
-      tid,
-      niter,
-      local_sums,
-      ctx_inertia_scale_in,
-      ctx_improvement_in,
-      ctx_alpha_in,
-      ctx_grad_in,
-      ctx_Mgrad_in,
-      ctx_search_in,
-      solver_niter_out,
-      overflow_out,
-      ctx_search_out,
-      ctx_search_dot_out,
-      ctx_prev_grad_out,
-      ctx_prev_Mgrad_out,
-      nsolving_out,
-      ctx_done_out,
-    )
-
-  return kernel
-
-
-@cache_kernel
-def _solve_search_update_cg_diag_tiled(warn_overflow: int, record_iter_overflow: bool = True):
-  finish_update = _cg_finish_search_update_func(warn_overflow, record_iter_overflow)
+  FUSED_DIAG = fused_diag
 
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
@@ -7460,41 +7234,75 @@ def _solve_search_update_cg_diag_tiled(warn_overflow: int, record_iter_overflow:
     niter = solver_niter_out[worldid] + 1
     BLOCK_DIM = wp.block_dim()
 
-    # Fused gradient, diagonal preconditioning, and Hager-Zhang inner products.
+    # Hager-Zhang: d' * y, y' * M * y, y' * Mgrad, d' * grad, and grad' * grad
     local_sums = types.vec5(0.0)
     for dofid in range(tid, nv, BLOCK_DIM):
-      grad = efc_Ma_in[worldid, dofid] - qfrc_smooth_in[worldid, dofid] - qfrc_constraint_in[worldid, dofid]
-      Mgrad = diag_prec_in[worldid, dofid] * grad
-      ctx_grad_out[worldid, dofid] = grad
-      ctx_Mgrad_out[worldid, dofid] = Mgrad
+      if wp.static(FUSED_DIAG):
+        grad = efc_Ma_in[worldid, dofid] - qfrc_smooth_in[worldid, dofid] - qfrc_constraint_in[worldid, dofid]
+        Mgrad = diag_prec_in[worldid, dofid] * grad
+        ctx_grad_out[worldid, dofid] = grad
+        ctx_Mgrad_out[worldid, dofid] = Mgrad
+      else:
+        grad = ctx_grad_out[worldid, dofid]
+        Mgrad = ctx_Mgrad_out[worldid, dofid]
       graddif = grad - ctx_prev_grad_in[worldid, dofid]
       mgraddif = Mgrad - ctx_prev_Mgrad_in[worldid, dofid]
       search = ctx_search_in[worldid, dofid]
       local_sums += types.vec5(search * graddif, graddif * mgraddif, graddif * Mgrad, search * grad, grad * grad)
 
-    finish_update(
-      nv,
-      opt_tolerance,
-      opt_iterations,
-      worldid,
-      tid,
-      niter,
-      local_sums,
-      ctx_inertia_scale_in,
-      ctx_improvement_in,
-      ctx_alpha_in,
-      ctx_grad_out,
-      ctx_Mgrad_out,
-      ctx_search_in,
-      solver_niter_out,
-      overflow_out,
-      ctx_search_out,
-      ctx_search_dot_out,
-      ctx_prev_grad_out,
-      ctx_prev_Mgrad_out,
-      nsolving_out,
-      ctx_done_out,
-    )
+    # Also syncs the block before niter, done, search, and prev_grad are written.
+    sums = wp.tile_reduce(wp.add, wp.tile(local_sums, preserve_type=True))[0]
+
+    tolerance = opt_tolerance[worldid % opt_tolerance.shape[0]]
+    scale = ctx_inertia_scale_in[worldid]
+    alpha = ctx_alpha_in[worldid]
+    improvement = scale * ctx_improvement_in[worldid]
+    gradient = scale * wp.sqrt(sums[4])
+    done = (alpha == 0.0) or (improvement > 0.0 and improvement < tolerance) or (gradient < tolerance)
+    stop = done or niter == opt_iterations
+
+    if tid == 0:
+      solver_niter_out[worldid] = niter
+      if stop:
+        if wp.static(RECORD_ITER_OVERFLOW):
+          if not done:
+            if wp.static(bool(WARN_OVERFLOW & OverflowType.ITERATIONS)):
+              wp.printf(
+                "solver iterations limit reached - please increase iterations beyond %u\n"
+                "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.ITERATIONS (or = 0 for all)\n",
+                opt_iterations,
+              )
+            overflow_out[worldid] = overflow_out[worldid] | OverflowType.ITERATIONS
+        ctx_done_out[worldid] = True
+        wp.atomic_add(nsolving_out, 0, -1)  # kernel_analyzer: ignore[atomic]
+
+    if stop:
+      return
+
+    d_dot_y = sums[0]
+    if d_dot_y < types.MJ_MINVAL:
+      # conjugacy lost: restart to steepest descent
+      beta = 0.0
+    else:
+      inv_dy = 1.0 / d_dot_y
+      beta_hz = (sums[2] - 2.0 * sums[1] * inv_dy * sums[3]) * inv_dy
+      # diverge from MuJoCo C (eta_k < 0): clamp beta >= 0 (HZ+) to avoid amplifying 1-ulp
+      # parallel-reduction gradient differences (e.g. tree.xml) and an extra d' * d norm reduction
+      beta = wp.max(0.0, beta_hz)
+
+    local_search_dot = float(0.0)
+    for dofid in range(tid, nv, BLOCK_DIM):
+      mgrad = ctx_Mgrad_out[worldid, dofid]
+      search = -1.0 * mgrad + beta * ctx_search_in[worldid, dofid]
+      ctx_search_out[worldid, dofid] = search
+      local_search_dot += search * search
+      ctx_prev_grad_out[worldid, dofid] = ctx_grad_out[worldid, dofid]
+      ctx_prev_Mgrad_out[worldid, dofid] = mgrad
+
+    search_dot_sum = wp.tile_reduce(wp.add, wp.tile(local_search_dot, preserve_type=True))
+
+    if tid == 0:
+      ctx_search_dot_out[worldid] = search_dot_sum[0]
 
   return kernel
 
@@ -8443,70 +8251,39 @@ def _solver_iteration(
   # Hager-Zhang conjugate direction update
   record_iter_overflow = not bool(m.opt.enableflags & types.EnableBit.IPC)
   if m.opt.solver == types.SolverType.CG:
-    if diag_prec is not None:
-      wp.launch_tiled(
-        _solve_search_update_cg_diag_tiled(int(m.opt.warn_overflow), record_iter_overflow),
-        dim=d.nworld,
-        inputs=[
-          m.nv,
-          m.opt.tolerance,
-          m.opt.iterations,
-          d.qfrc_smooth,
-          d.qfrc_constraint,
-          d.efc.Ma,
-          ctx.inertia_scale,
-          ctx.prev_grad,
-          ctx.prev_Mgrad,
-          ctx.search,
-          ctx.improvement,
-          ctx.alpha,
-          ctx.done,
-          diag_prec,
-        ],
-        outputs=[
-          d.solver_niter,
-          d.overflow,
-          ctx.grad,
-          ctx.Mgrad,
-          ctx.search,
-          ctx.search_dot,
-          ctx.prev_grad,
-          ctx.prev_Mgrad,
-          nsolving,
-          ctx.done,
-        ],
-        block_dim=m.block_dim.solve_search_update_cg,
-      )
-    else:
-      wp.launch_tiled(
-        _solve_search_update_cg_tiled(int(m.opt.warn_overflow), record_iter_overflow),
-        dim=d.nworld,
-        inputs=[
-          m.nv,
-          m.opt.tolerance,
-          m.opt.iterations,
-          ctx.inertia_scale,
-          ctx.grad,
-          ctx.Mgrad,
-          ctx.prev_grad,
-          ctx.prev_Mgrad,
-          ctx.search,
-          ctx.improvement,
-          ctx.alpha,
-          ctx.done,
-        ],
-        outputs=[
-          d.solver_niter,
-          d.overflow,
-          ctx.search,
-          ctx.search_dot,
-          ctx.prev_grad,
-          ctx.prev_Mgrad,
-          nsolving,
-          ctx.done,
-        ],
-        block_dim=m.block_dim.solve_search_update_cg,
-      )
+    wp.launch_tiled(
+      _solve_search_update_cg_tiled(int(m.opt.warn_overflow), record_iter_overflow, diag_prec is not None),
+      dim=d.nworld,
+      inputs=[
+        m.nv,
+        m.opt.tolerance,
+        m.opt.iterations,
+        d.qfrc_smooth,
+        d.qfrc_constraint,
+        d.efc.Ma,
+        ctx.inertia_scale,
+        ctx.prev_grad,
+        ctx.prev_Mgrad,
+        ctx.search,
+        ctx.improvement,
+        ctx.alpha,
+        ctx.done,
+        diag_prec,
+      ],
+      outputs=[
+        d.solver_niter,
+        d.overflow,
+        ctx.grad,
+        ctx.Mgrad,
+        ctx.search,
+        ctx.search_dot,
+        ctx.prev_grad,
+        ctx.prev_Mgrad,
+        nsolving,
+        ctx.done,
+      ],
+      block_dim=m.block_dim.solve_search_update_cg,
+    )
 
   else:
     wp.launch(
@@ -9046,41 +8823,32 @@ def _solve(
 
   # CG search = -Mgrad
   if m.opt.solver == types.SolverType.CG:
-    if diag_prec is not None:
-      wp.launch_tiled(
-        _solve_init_search_cg_diag_tiled,
-        dim=d.nworld,
-        inputs=[
-          m.nv,
-          m.opt.tolerance,
-          m.opt.integrator,
-          d.qfrc_smooth,
-          d.qfrc_constraint,
-          d.efc.Ma,
-          ctx.inertia_scale,
-          diag_prec,
-        ],
-        outputs=[
-          ctx.grad,
-          ctx.grad_dot,
-          ctx.Mgrad,
-          ctx.search,
-          ctx.search_dot,
-          ctx.prev_grad,
-          ctx.prev_Mgrad,
-          ctx.done,
-          nsolving,
-        ],
-        block_dim=m.block_dim.solve_init_search_cg,
-      )
-    else:
-      wp.launch_tiled(
-        _solve_init_search_cg_tiled,
-        dim=d.nworld,
-        inputs=[m.nv, m.opt.tolerance, m.opt.integrator, ctx.inertia_scale, ctx.grad, ctx.grad_dot, ctx.Mgrad],
-        outputs=[ctx.search, ctx.search_dot, ctx.prev_grad, ctx.prev_Mgrad, ctx.done, nsolving],
-        block_dim=m.block_dim.solve_init_search_cg,
-      )
+    wp.launch_tiled(
+      _solve_init_search_cg_tiled(diag_prec is not None),
+      dim=d.nworld,
+      inputs=[
+        m.nv,
+        m.opt.tolerance,
+        m.opt.integrator,
+        d.qfrc_smooth,
+        d.qfrc_constraint,
+        d.efc.Ma,
+        ctx.inertia_scale,
+        diag_prec,
+      ],
+      outputs=[
+        ctx.grad,
+        ctx.grad_dot,
+        ctx.Mgrad,
+        ctx.search,
+        ctx.search_dot,
+        ctx.prev_grad,
+        ctx.prev_Mgrad,
+        ctx.done,
+        nsolving,
+      ],
+      block_dim=m.block_dim.solve_init_search_cg,
+    )
   elif m.opt.solver == types.SolverType.NEWTON and is_discrete and skip is not None:
     wp.launch(
       _solve_init_done_newton,

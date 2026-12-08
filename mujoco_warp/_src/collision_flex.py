@@ -3848,7 +3848,7 @@ def _filter_and_write_contacts_body(
       ],
     )
 
-    if _can_capture_if(m, ws.flex_num_groups, requires_sort=True):
+    if _can_capture_if(m, ws.flex_num_groups):
       wp.capture_if(
         ws.flex_num_groups,
         on_true=_run_filter_flex_fps,

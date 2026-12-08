@@ -509,16 +509,62 @@ def create_blocked_cholesky_sparse_tiles_factorize_solve_newton_func(
 
 
 @lru_cache(maxsize=None)
+def _create_sparse_tiles_backsolve_func(block_size: int, matrix_size_static: int):
+  nwords_static = (matrix_size_static // block_size + 63) // 64
+
+  @wp.func
+  def sparse_tiles_backsolve_func(
+    # In:
+    U: wp.array2d[float],
+    rhs_tile: wp.tile[float, matrix_size_static, 1],
+    col_mask: wp.array2d[wp.uint64],
+    tile_is_diag: wp.array[int],
+    ntiles: int,
+  ):
+    """Second substitution (ti = 0 to ntiles - 1): solve R^T x = y in-place on rhs_tile."""
+    for ti in range(ntiles):
+      if tile_is_diag[ti] == 0:
+        i = ti * block_size
+        tmp_tile = wp.tile_view(rhs_tile, shape=(block_size, 1), offset=(i, 0))
+        for w in range(wp.static(nwords_static)):
+          cmask = col_mask[ti, w]
+          while cmask != wp.uint64(0):
+            tk = w * 64 + ctz64(cmask)
+            cmask = cmask & (cmask - wp.uint64(1))
+            k = tk * block_size
+            R_ki_tile = wp.tile_load(
+              U,
+              shape=(block_size, block_size),
+              offset=(k, i),
+              storage="shared",
+              bounds_check=False,
+              aligned=True,
+            )
+            x_tile = wp.tile_view(rhs_tile, shape=(block_size, 1), offset=(k, 0))
+            wp.tile_matmul(wp.tile_transpose(R_ki_tile), x_tile, tmp_tile, alpha=-1.0)
+        U_tile = wp.tile_load(
+          U,
+          shape=(block_size, block_size),
+          offset=(i, i),
+          storage="shared",
+          bounds_check=False,
+          aligned=True,
+        )
+        wp.tile_upper_solve_inplace(U_tile, tmp_tile)
+
+  return sparse_tiles_backsolve_func
+
+
+@lru_cache(maxsize=None)
 def create_blocked_cholesky_sparse_tiles_solve_newton_func(
   block_size: int,
   matrix_size_static: int,
   vector_size_static: int,
   skip_fwd: bool = False,
-  with_newton_decrement: bool = True,
 ):
   SKIP_FWD = skip_fwd
-  WITH_NEWTON_DECREMENT = with_newton_decrement
   nwords_static = (matrix_size_static // block_size + 63) // 64
+  backsolve = _create_sparse_tiles_backsolve_func(block_size, matrix_size_static)
 
   @wp.func
   def blocked_cholesky_sparse_tiles_solve_func(
@@ -576,43 +622,41 @@ def create_blocked_cholesky_sparse_tiles_solve_newton_func(
           )
           wp.tile_lower_solve_inplace(wp.tile_transpose(U_tile), rhs_view)
 
-    # Second substitution (ti = 0 to ntiles - 1): solve R^T x = y
-    for ti in range(ntiles):
-      if tile_is_diag[ti] == 0:
-        i = ti * block_size
-        tmp_tile = wp.tile_view(rhs_tile, shape=(block_size, 1), offset=(i, 0))
-        for w in range(wp.static(nwords_static)):
-          cmask = col_mask[ti, w]
-          while cmask != wp.uint64(0):
-            tk = w * 64 + ctz64(cmask)
-            cmask = cmask & (cmask - wp.uint64(1))
-            k = tk * block_size
-            R_ki_tile = wp.tile_load(
-              U,
-              shape=(block_size, block_size),
-              offset=(k, i),
-              storage="shared",
-              bounds_check=False,
-              aligned=True,
-            )
-            x_tile = wp.tile_view(rhs_tile, shape=(block_size, 1), offset=(k, 0))
-            wp.tile_matmul(wp.tile_transpose(R_ki_tile), x_tile, tmp_tile, alpha=-1.0)
-        U_tile = wp.tile_load(
-          U,
-          shape=(block_size, block_size),
-          offset=(i, i),
-          storage="shared",
-          bounds_check=False,
-          aligned=True,
-        )
-        wp.tile_upper_solve_inplace(U_tile, tmp_tile)
-
-    sums = wp.vec2(0.0)
-    if wp.static(WITH_NEWTON_DECREMENT):
-      sums = wp.static(_create_newton_decrement_func(matrix_size_static, vector_size_static))(rhs_tile, b, result_out)
-    else:
-      active_solution = wp.tile_view(rhs_tile, shape=(vector_size_static, 1), offset=(0, 0))
-      wp.tile_store(result_out, active_solution, offset=(0, 0), bounds_check=False)
-    return sums
+    backsolve(U, rhs_tile, col_mask, tile_is_diag, ntiles)
+    return wp.static(_create_newton_decrement_func(matrix_size_static, vector_size_static))(rhs_tile, b, result_out)
 
   return blocked_cholesky_sparse_tiles_solve_func
+
+
+@lru_cache(maxsize=None)
+def create_blocked_cholesky_sparse_tiles_backsolve_func(
+  block_size: int,
+  matrix_size_static: int,
+  vector_size_static: int,
+):
+  backsolve = _create_sparse_tiles_backsolve_func(block_size, matrix_size_static)
+
+  @wp.func
+  def blocked_cholesky_sparse_tiles_backsolve_func(
+    # In:
+    U: wp.array2d[float],
+    rhs_work: wp.array2d[float],
+    col_mask: wp.array2d[wp.uint64],
+    tile_is_diag: wp.array[int],
+    matrix_size: int,
+    # Out:
+    result_out: wp.array2d[float],
+  ):
+    """Reverse block Cholesky backward substitution R^T x = y skipping zero and diagonal tiles."""
+    rhs_tile = wp.tile_load(
+      rhs_work,
+      shape=(matrix_size_static, 1),
+      offset=(0, 0),
+      storage="shared",
+      bounds_check=False,
+    )
+    backsolve(U, rhs_tile, col_mask, tile_is_diag, matrix_size // block_size)
+    active_solution = wp.tile_view(rhs_tile, shape=(vector_size_static, 1), offset=(0, 0))
+    wp.tile_store(result_out, active_solution, offset=(0, 0), bounds_check=False)
+
+  return blocked_cholesky_sparse_tiles_backsolve_func

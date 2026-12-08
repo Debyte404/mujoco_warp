@@ -1089,14 +1089,12 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.has_flex_passive = bool(
     mjm.nflex > 0 and np.any((mjm.flex_passive != 0) & (mjm.flex_rigid == 0) & (mjm.flex_interp == 0) & (mjm.flex_dim >= 2))
   )
-  m.has_flex_elasticity = bool(
-    any(mjm.flex_interp[f] == 0 and mjm.flex_stiffnessadr[f] >= 0 and mjm.flex_elemnum[f] > 0 for f in range(mjm.nflex))
+  m.has_flex_elasticity = any(
+    mjm.flex_interp[f] == 0 and mjm.flex_stiffnessadr[f] >= 0 and mjm.flex_elemnum[f] > 0 for f in range(mjm.nflex)
   )
-  m.has_flex_2d_bending = bool(
-    any(
-      mjm.flex_interp[f] == 0 and mjm.flex_dim[f] == 2 and mjm.flex_bendingadr[f] >= 0 and mjm.flex_edgenum[f] > 0
-      for f in range(mjm.nflex)
-    )
+  m.has_flex_2d_bending = any(
+    mjm.flex_interp[f] == 0 and mjm.flex_dim[f] == 2 and mjm.flex_bendingadr[f] >= 0 and mjm.flex_edgenum[f] > 0
+    for f in range(mjm.nflex)
   )
   m.has_flex_snh = any(
     mjm.flex_interp[f] == 0

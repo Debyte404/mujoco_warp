@@ -13,7 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 
-from typing import Optional, Tuple
+from typing import Optional
 
 import warp as wp
 
@@ -3779,7 +3779,7 @@ def _unpack_interp_cell(
   flex_stiffness: wp.array[float],
   # In:
   mapping: wp.vec4i,
-) -> Tuple[bool, int, int, int, int, int]:
+) -> tuple[bool, int, int, int, int, int]:
   """Unpacks interpolated flex cell metadata; returns k_base = -1 when inactive."""
   f = mapping[0]
   order = flex_interp[f]
@@ -5050,6 +5050,7 @@ def _eff_pcg_fused_tiled(
           for j in range(rownnz):
             adr = rowadr + j
             s += efm_K_val_in[worldid, adr] * efm_p_out[worldid, efm_K_colind[adr]]
+        # d.qHLD.shape[1] == 0 guarantees diagonal M, so M_rowadr[dofid] is the diagonal entry.
         ap = M_in[worldid, M_rowadr[dofid]] * p_i + s
         if wp.static(enable_sleep):
           if tree_awake_in[worldid, dof_treeid[dofid]] == 0:
@@ -6360,6 +6361,7 @@ def eff_prec_fold(
     )
 
   if m.nefmdof > 0:
+    # Keep pre-copy folded efc diagonals in diag_src while filling uncovered DOFs with qHDiagInv.
     fill_uncovered = 3 * m.nefmdof < m.nv and d.qHLD.shape[1] == 0 and m.nflexrodedge == 0 and not m.efm0_active
     diag_src = wp.clone(tw_diag) if fill_uncovered else tw_diag
     if fill_uncovered:
@@ -6707,7 +6709,8 @@ def eff_solve(
     )
   )
 
-  # Fused per-world PCG kernel for diagonal-qH CSR systems.
+  # Fused per-world PCG kernel for diagonal-qH CSR systems (low actuator count avoids serial
+  # tid==0 bottleneck; large nv with small nworld stays on multi-CTA launches for SM occupancy).
   if (
     m.opt.iterations > 0
     and has_flex_any
@@ -6728,6 +6731,7 @@ def eff_solve(
     efm_r = wp.empty((d.nworld, m.nv), dtype=float)
     efm_p = wp.empty((d.nworld, m.nv), dtype=float)
     efm_Ap = wp.empty((d.nworld, m.nv), dtype=float)
+    # Wider CTAs for large nv when few worlds cannot fill SMs; cap at 256 for high-nworld occupancy.
     fused_block_dim = (512 if d.nworld < 32 else 256) if m.nv > 256 else m.block_dim.eff_pcg
     wp.launch_tiled(
       _eff_pcg_fused_tiled(

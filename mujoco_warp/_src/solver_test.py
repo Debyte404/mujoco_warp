@@ -520,19 +520,23 @@ class SolverTest(parameterized.TestCase):
         1,
         wp.array([1.0e-6], dtype=float),
         1,
+        None,
+        None,
+        None,
         wp.array([1.0], dtype=float),
-        wp.ones((1, 1), dtype=float),
-        wp.zeros((1, 1), dtype=float),
         wp.zeros((1, 1), dtype=float),
         wp.zeros((1, 1), dtype=float),
         wp.zeros((1, 1), dtype=float),
         wp.array([1.0], dtype=float),
         wp.array([1.0], dtype=float),
         done,
+        None,
       ],
       outputs=[
         solver_niter,
         overflow,
+        wp.ones((1, 1), dtype=float),
+        wp.zeros((1, 1), dtype=float),
         wp.zeros((1, 1), dtype=float),
         wp.zeros(1, dtype=float),
         wp.zeros((1, 1), dtype=float),
@@ -561,19 +565,23 @@ class SolverTest(parameterized.TestCase):
         1,
         wp.array([1.0e-6], dtype=float),
         100,
+        None,
+        None,
+        None,
         wp.array([1.0], dtype=float),
-        wp.ones((1, 1), dtype=float),
-        wp.zeros((1, 1), dtype=float),
         wp.zeros((1, 1), dtype=float),
         wp.zeros((1, 1), dtype=float),
         wp.zeros((1, 1), dtype=float),
         wp.array([1.0], dtype=float),
         wp.array([0.0], dtype=float),
         done,
+        None,
       ],
       outputs=[
         solver_niter,
         overflow,
+        wp.ones((1, 1), dtype=float),
+        wp.zeros((1, 1), dtype=float),
         wp.zeros((1, 1), dtype=float),
         wp.zeros(1, dtype=float),
         wp.zeros((1, 1), dtype=float),
@@ -609,17 +617,19 @@ class SolverTest(parameterized.TestCase):
         2,
         wp.array([1.0e-6], dtype=float),
         100,
+        None,
+        None,
+        None,
         wp.ones(3, dtype=float),
-        grad,
-        Mgrad,
         prev_grad,
         prev_Mgrad,
         search,
         wp.ones(3, dtype=float),
         wp.ones(3, dtype=float),
         done,
+        None,
       ],
-      outputs=[solver_niter, overflow, search, search_dot, prev_grad, prev_Mgrad, nsolving, done],
+      outputs=[solver_niter, overflow, grad, Mgrad, search, search_dot, prev_grad, prev_Mgrad, nsolving, done],
       block_dim=32,
     )
 
@@ -1953,9 +1963,11 @@ class SolverTest(parameterized.TestCase):
   def test_cg_tiled_kernels_are_unique(self):
     """Ensure CG tiled kernels with custom block_dim do not share solver.py's module."""
     shared_module = solver._solve_init_efc.module
-    self.assertNotEqual(solver._solve_init_search_cg_tiled.module, shared_module)
+    self.assertNotEqual(solver._solve_init_search_cg_tiled().module, shared_module)
+    self.assertNotEqual(solver._solve_init_search_cg_tiled(True).module, shared_module)
     self.assertNotEqual(solver._update_gradient_grad_tiled.module, shared_module)
     self.assertNotEqual(solver._solve_search_update_cg_tiled(0).module, shared_module)
+    self.assertNotEqual(solver._solve_search_update_cg_tiled(0, True, True).module, shared_module)
 
   @parameterized.parameters(1, 2)
   def test_elliptic_dense_hessian(self, nworld):
@@ -4872,9 +4884,15 @@ class CompactSolverTest(parameterized.TestCase):
       np.testing.assert_allclose(qacc_smooth[w], mjd_w.qacc_smooth, atol=1e-3, rtol=1e-2)
     self.assertFalse(np.allclose(qacc_smooth[0], qacc_smooth[1]))
 
-    _, _, m_fluid, d_fluid = test_data.fixture(xml=base_xml.format(opt='density="1.2" viscosity="0.01"', flags=""), nworld=1)
+    mjm_fluid, mjd_fluid, m_fluid, d_fluid = test_data.fixture(
+      xml=base_xml.format(opt='density="1.2" viscosity="0.01"', flags=""), nworld=1, qvel_noise=0.1
+    )
     self.assertTrue(m_fluid.has_fluid)
-    self.assertFalse(solver.use_eff_solve_newton(m_fluid, d_fluid))
+    self.assertTrue(solver.use_eff_solve_newton(m_fluid, d_fluid))
+    d_fluid.qacc_smooth.fill_(wp.inf)
+    mjw.forward(m_fluid, d_fluid)
+    mujoco.mj_forward(mjm_fluid, mjd_fluid)
+    np.testing.assert_allclose(d_fluid.qacc_smooth.numpy()[0], mjd_fluid.qacc_smooth, atol=1e-3, rtol=1e-2)
 
     _, _, m_nopass, d_nopass = test_data.fixture(
       xml=base_xml.format(opt="", flags='spring="disable" damper="disable"'), nworld=1
@@ -5032,6 +5050,8 @@ class CompactSolverTest(parameterized.TestCase):
     # Verify NWORDS=1 vs NWORDS=2 parity and word-1 marking in tendon, actuator, and efmcon markers.
     cols_w0 = np.array([1, 3, 18, 40], dtype=np.int32)
     vals_w0 = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+    z_bool = wp.zeros((1,), dtype=bool)
+    z_int = wp.zeros((1,), dtype=int)
     ten_marks = []
     act_marks = []
     con_marks = []
@@ -5048,9 +5068,9 @@ class CompactSolverTest(parameterized.TestCase):
           wp.array(cols_w0, dtype=int),
           wp.array([vals_w0], dtype=float),
           wp.array([[1.0]], dtype=float),
-          wp.zeros((1,), dtype=bool),
-          wp.zeros((1,), dtype=int),
-          wp.zeros((1,), dtype=int),
+          z_bool,
+          z_int,
+          z_int,
         ],
         outputs=[cm, od],
       )
@@ -5067,9 +5087,9 @@ class CompactSolverTest(parameterized.TestCase):
           wp.array([cols_w0], dtype=int),
           wp.array([vals_w0], dtype=float),
           wp.array([[1.0]], dtype=float),
-          wp.zeros((1,), dtype=bool),
-          wp.zeros((1,), dtype=int),
-          wp.zeros((1,), dtype=int),
+          z_bool,
+          z_int,
+          z_int,
         ],
         outputs=[cm, od],
       )
@@ -5082,15 +5102,15 @@ class CompactSolverTest(parameterized.TestCase):
         dim=1,
         inputs=[
           1,
-          wp.array([0], dtype=int),
+          z_int,
           wp.array([1], dtype=int),
           wp.array([cols_w0], dtype=int),
           wp.array([vals_w0], dtype=float),
           wp.array([1.0], dtype=float),
           wp.array([len(cols_w0)], dtype=int),
-          wp.zeros((1,), dtype=bool),
-          wp.zeros((1,), dtype=int),
-          wp.zeros((1,), dtype=int),
+          z_bool,
+          z_int,
+          z_int,
         ],
         outputs=[cm, od],
       )
@@ -5114,9 +5134,9 @@ class CompactSolverTest(parameterized.TestCase):
         wp.array(cols_hi, dtype=int),
         wp.array([vals_hi], dtype=float),
         wp.array([[1.0]], dtype=float),
-        wp.zeros((1,), dtype=bool),
-        wp.zeros((1,), dtype=int),
-        wp.zeros((1,), dtype=int),
+        z_bool,
+        z_int,
+        z_int,
       ],
       outputs=[cm, od],
     )

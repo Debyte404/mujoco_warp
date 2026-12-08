@@ -39,6 +39,7 @@ MJ_MAX_EPAFACES = 5
 TILE_SIZE_JTDAJ_SPARSE = 16
 TILE_SIZE_JTDAJ_DENSE = 16
 TILE_SIZE_CHOLESKY_SPARSE_LARGE = 32
+# nv threshold above which 32-wide tiles amortize tile-Cholesky overhead on large flex models
 SPARSE_CHOLESKY_TILE32_DIM = 384
 # max Newton Hessian size factored as one tile; past it the blocked path's factor reuse wins on
 # Blackwell (Ada keeps one tile ahead to 64)
@@ -91,7 +92,6 @@ class BlockDim:
     spatial_tendon_wrap: spatial tendon wrap assembly block dimension (smooth)
     update_gradient_cholesky: update gradient Cholesky block dimension (solver)
     update_gradient_cholesky_blocked: update gradient Cholesky blocked block dimension (solver)
-    update_gradient_cholesky_sparse: sparse-tile Cholesky block dimension (solver)
     update_gradient_JTDAJ_sparse: update gradient JTDAJ sparse block dimension (solver)
     update_gradient_JTDAJ_dense: largest update gradient JTDAJ dense block dimension (solver)
     linesearch_iterative: linesearch iterative block dimension (solver)
@@ -145,7 +145,6 @@ class BlockDim:
   # solver
   update_gradient_cholesky: int = 32
   update_gradient_cholesky_blocked: int = 32
-  update_gradient_cholesky_sparse: int = 128
   update_gradient_JTDAJ_sparse: int = 128
   update_gradient_JTDAJ_dense: int = 128
   linesearch_iterative: int = 32
